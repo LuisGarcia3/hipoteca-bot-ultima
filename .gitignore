@@ -1,0 +1,17 @@
+﻿.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+__pycache__/
+*.pyc
+
+.venv/
+venv/
+
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+*.bak
