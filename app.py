@@ -1,11 +1,9 @@
-"""HipotecaBot INVI Pro · demo de seguimiento personal con chat como interfaz principal.
-Los expedientes son sintéticos, NO representan cuentas ni pagos oficiales del INVI.
-"""
 from __future__ import annotations
 
 import hashlib
 import html
 import io
+import wave
 import math
 import re
 import sqlite3
@@ -45,6 +43,36 @@ header[data-testid="stHeader"]{background:transparent}
 [data-testid="stAlert"]{border-radius:13px}
 @media(max-width:700px){.block-container{padding-left:.75rem!important;padding-right:.75rem!important}}
 </style>''', unsafe_allow_html=True)
+
+
+def transcribir_nota_voz(audio_wav: bytes) -> str:
+    """Reconoce voz en español. La transcripción utiliza el servicio externo de Google."""
+    import speech_recognition as sr
+
+    if len(audio_wav) > 8 * 1024 * 1024:
+        raise ValueError('La nota de voz supera el tamaño permitido (8 MB).')
+    if not audio_wav:
+        raise ValueError('No se recibió una grabación.')
+    try:
+        with wave.open(io.BytesIO(audio_wav), 'rb') as archivo:
+            duracion = archivo.getnframes() / max(archivo.getframerate(), 1)
+            if duracion > 90:
+                raise ValueError('Graba una nota de hasta 90 segundos.')
+    except wave.Error as exc:
+        raise ValueError('La grabación no tiene un formato WAV válido.') from exc
+
+    reconocedor = sr.Recognizer()
+    with sr.AudioFile(io.BytesIO(audio_wav)) as fuente:
+        voz = reconocedor.record(fuente)
+    try:
+        texto = reconocedor.recognize_google(voz, language='es-MX')
+    except sr.UnknownValueError as exc:
+        raise ValueError('No pude entender el audio. Habla con claridad y vuelve a intentarlo.') from exc
+    except sr.RequestError as exc:
+        raise ValueError('No fue posible conectar con el servicio de transcripción.') from exc
+    if not texto or not texto.strip():
+        raise ValueError('La nota de voz no contiene palabras reconocibles.')
+    return texto.strip()[:900]
 
 
 def peso(x):
@@ -193,7 +221,7 @@ def sesion_valida():
 if not sesion_valida():
     # Eliminar el estado de acceso inconsistente y cualquier chat antiguo.
     for clave in ('entrada_activa', 'correo_sesion', 'chat_demo',
-                  'chat_demo_cuenta', 'consulta_rapida', 'ia_demo', 'hablar_demo'):
+                  'chat_demo_cuenta', 'consulta_rapida', 'ia_demo', 'hablar_demo', 'transcribir_demo'):
         st.session_state.pop(clave, None)
 
 if not sesion_valida():
@@ -288,6 +316,8 @@ if not st.session_state.chat_demo:
 for i,msg in enumerate(st.session_state.chat_demo):
     with st.chat_message(msg['role'],avatar='🏠' if msg['role']=='assistant' else '👤'):
         st.markdown(msg['content'])
+        if msg.get('nota_voz'):
+            st.audio(msg['nota_voz'],format='audio/wav')
         if msg.get('grafica'):
             st.plotly_chart(grafica(resumen['tabla']),use_container_width=True,config={'displayModeBar':False},key=f'g{i}')
 
@@ -297,6 +327,10 @@ with st.expander('Cómo funciona · Privacidad y voz',expanded=False):
                 'en SQLite local, que no garantiza persistencia en Streamlit Community Cloud.\n\n'
                 '**IA externa:** puede activarse abajo; solo se envía una síntesis de cifras del ejemplo, nunca el correo ni '
                 'el identificador ficticio. No escribas datos bancarios, contraseñas ni documentos reales.')
+    st.caption('🎙️ Micrófono: graba desde la barra inferior. La nota se conserva únicamente en este chat de sesión, no como pago ni archivo permanente.')
+    st.toggle('Permitir transcripción de voz mediante servicio externo de Google (español)',
+              value=False, key='transcribir_demo',
+              help='Al enviar una nota de voz, el audio se comparte con Google para convertirlo a texto. No dictes contraseñas ni datos bancarios.')
     hablar=st.toggle('Escuchar respuestas con Fish Audio (opcional)',value=False,key='hablar_demo')
     usar_ia=st.toggle('Consultar NVIDIA para preguntas abiertas (opcional)',value=False,key='ia_demo',
                       disabled=proveedor_disponible()!='NVIDIA')
@@ -312,14 +346,45 @@ if not st.session_state.chat_demo:
     with c3:
         if st.button('¿Qué hago ahora?',use_container_width=True):st.session_state.consulta_rapida='¿Qué hago para mejorar mis pagos?'
 
-pregunta=st.chat_input('Pregunta por tus pagos, tu avance o tus próximos pasos…')
-pregunta=pregunta or st.session_state.pop('consulta_rapida',None)
+# st.chat_input permanece pegado a la parte inferior y ahora incorpora micrófono.
+# Streamlit >= 1.54: accept_audio ofrece grabar/detener/enviar desde la barra.
+envio=st.chat_input('Escribe o graba tu pregunta… 🎙️',accept_audio=True,audio_sample_rate=16000)
+pregunta=None
+nota_voz=None
+if envio:
+    pregunta=(envio.text or '').strip()
+    if envio.audio is not None:
+        nota_voz=envio.audio.getvalue()
+        if not st.session_state.get('transcribir_demo'):
+            # La nota queda visible en la conversación sin enviar audio a terceros.
+            st.session_state.chat_demo.append({
+                'role':'user', 'content':'🎙️ Nota de voz guardada en esta sesión (sin transcribir).',
+                'nota_voz':nota_voz,
+            })
+            st.info('La nota se guardó en este chat. Para que HipotecaBot responda, activa la transcripción en «Cómo funciona · Privacidad y voz» y graba de nuevo.')
+            st.stop()
+        try:
+            with st.spinner('Transcribiendo tu nota de voz…'):
+                voz_a_texto=transcribir_nota_voz(nota_voz)
+            pregunta=(pregunta+' '+voz_a_texto).strip() if pregunta else voz_a_texto
+        except Exception as exc:
+            st.session_state.chat_demo.append({
+                'role':'user', 'content':'🎙️ Nota de voz guardada en esta sesión (sin transcripción).',
+                'nota_voz':nota_voz,
+            })
+            st.warning(str(exc))
+            st.stop()
+else:
+    pregunta=st.session_state.pop('consulta_rapida',None)
+
 if pregunta and pregunta.strip():
     pregunta=pregunta.strip()[:900]
-    st.session_state.chat_demo.append({'role':'user','content':pregunta})
+    st.session_state.chat_demo.append({'role':'user','content':pregunta, 'nota_voz':nota_voz})
     local,con_grafica=respuesta_basada_en_pagos(pregunta,perfil,resumen)
     with st.chat_message('user',avatar='👤'):
         st.markdown(pregunta)
+        if nota_voz:
+            st.audio(nota_voz,format='audio/wav')
     with st.chat_message('assistant',avatar='🏠'):
         if local:
             respuesta=local
