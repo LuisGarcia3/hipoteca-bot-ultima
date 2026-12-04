@@ -897,6 +897,86 @@ if not sesion_valida():
 
             st.rerun()
 
+        
         else:
+
+            respuesta = (
+                "Con tu historial de ejemplo "
+                "puedo mostrar importes, "
+                "evolución y pasos concretos.\n\n"
+                "Puedes preguntar:\n"
+                "- ¿Cómo voy con mis pagos?\n"
+                "- ¿Cuánto me falta?\n"
+                "- ¿Qué hago ahora?\n\n"
+                "Para consultas generales más "
+                "complejas, puedes activar "
+                "NVIDIA en las opciones."
+            )
+
+            st.markdown(
+                respuesta
+            )
+
+        # Mostrar la gráfica dentro del chat
+
+        if mostrar_grafica:
+
+            st.plotly_chart(
+                grafica(
+                    resumen["tabla"]
+                ),
+                use_container_width=True,
+                config={
+                    "displayModeBar": False,
+                },
+            )
+
+        # Reproducir la respuesta con Fish Audio
+
+        if st.session_state.get(
+            "hablar_demo"
+        ):
+
+            try:
+
+                from fish_voice import (
+                    generar_voz_fish,
+                )
+
+                texto_voz = re.sub(
+                    r"[`*_#>\[\]]",
+                    "",
+                    respuesta,
+                )[:1800]
+
+                audio = generar_voz_fish(
+                    texto_voz
+                )
+
+                st.audio(
+                    audio,
+                    format="audio/mp3",
+                )
+
+            except Exception:
+
+                st.caption(
+                    "No se pudo generar el audio; "
+                    "la respuesta escrita "
+                    "está disponible."
+                )
+
+    # Guardar la respuesta en el historial
+
+    st.session_state[
+        "chat_demo"
+    ].append(
+        {
+            "role": "assistant",
+            "content": respuesta,
+            "grafica": mostrar_grafica,
+        }
+    )
+
 
         
