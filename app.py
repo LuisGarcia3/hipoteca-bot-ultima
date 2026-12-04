@@ -1,5 +1,5 @@
 
-"""HipotecaBot: seguimiento hipotecario de demostración."""
+"""HipotecaBot · Demostración de seguimiento hipotecario."""
 
 from __future__ import annotations
 
@@ -25,8 +25,17 @@ from ia_proveedores import (
 )
 
 ROOT = Path(__file__).resolve().parent
-EXCEL = ROOT / "datos" / "historiales_hipotecarios_demo.xlsx"
+
+# Conservamos el nombre original del Excel para evitar
+# errores al cargar los datos y generar las gráficas.
+EXCEL = ROOT / "datos" / "INVI_datos_2020_2021_2023.xlsx"
 BD = ROOT / "datos" / "seguimiento_demo.sqlite3"
+
+MES = [
+    "Enero", "Febrero", "Marzo", "Abril",
+    "Mayo", "Junio", "Julio", "Agosto",
+    "Septiembre", "Octubre", "Noviembre", "Diciembre",
+]
 
 st.set_page_config(
     page_title="HipotecaBot · Mi seguimiento",
@@ -69,6 +78,25 @@ st.markdown(
 
     .hb-top small {
         color: #d0f7e9;
+    }
+
+    .hb-card {
+        background: white;
+        border: 1px solid #d7ded9;
+        border-radius: 16px;
+        padding: 15px 18px;
+        margin: 10px 0;
+    }
+
+    .hb-stat {
+        font-size: 1.25rem;
+        font-weight: 760;
+        color: #075e54;
+    }
+
+    .hb-hint {
+        font-size: .88rem;
+        color: #58665f;
     }
 
     [data-testid="stChatMessage"] {
@@ -124,7 +152,7 @@ st.markdown(
         border-radius: 13px;
     }
 
-    @media(max-width:700px) {
+    @media (max-width: 700px) {
         .block-container {
             padding-left: .75rem !important;
             padding-right: .75rem !important;
@@ -140,22 +168,28 @@ def peso(valor):
     return f"${float(valor):,.2f} MXN"
 
 
-def texto_neutro(texto):
-    """Sustituye menciones institucionales en respuestas externas."""
+def neutralizar_texto(texto):
+    """
+    Evita mencionar instituciones específicas
+    al mostrar las respuestas del chatbot.
+
+    No modifica las cifras ni los datos empleados
+    para las gráficas.
+    """
     texto = str(texto or "")
 
-    nombre_corto = "IN" + "VI"
+    acronimo = "IN" + "VI"
 
     texto = re.sub(
-        r"\b" + nombre_corto + r"\b",
-        "la entidad administradora del crédito",
+        r"\b" + acronimo + r"\b",
+        "la entidad que administra tu crédito",
         texto,
         flags=re.IGNORECASE,
     )
 
     texto = re.sub(
         r"\bInstituto de Vivienda(?: de la Ciudad de M[eé]xico)?\b",
-        "la entidad administradora del crédito",
+        "la entidad que administra tu crédito",
         texto,
         flags=re.IGNORECASE,
     )
@@ -163,15 +197,45 @@ def texto_neutro(texto):
     return texto
 
 
+def filtrar_stream(fragmentos):
+    """
+    Procesa las respuestas progresivas de NVIDIA
+    evitando que se muestren referencias institucionales.
+    """
+    pendiente = ""
+
+    for parte in fragmentos:
+        if parte is None:
+            continue
+
+        pendiente += str(parte)
+
+        if len(pendiente) > 220:
+            corte = pendiente.rfind(
+                " ",
+                0,
+                len(pendiente) - 130,
+            )
+
+            if corte > 0:
+                yield neutralizar_texto(
+                    pendiente[:corte + 1]
+                )
+                pendiente = pendiente[corte + 1:]
+
+    if pendiente:
+        yield neutralizar_texto(pendiente)
+
+
 def limpiar(texto):
-    texto = unicodedata.normalize(
+    normalizado = unicodedata.normalize(
         "NFKD",
         str(texto).lower(),
     )
 
     return "".join(
         caracter
-        for caracter in texto
+        for caracter in normalizado
         if not unicodedata.combining(caracter)
     )
 
@@ -181,7 +245,8 @@ def cargar_datos():
 
     if not EXCEL.exists():
         raise FileNotFoundError(
-            "Falta datos/historiales_hipotecarios_demo.xlsx"
+            "No se encontró el archivo de historiales "
+            "de ejemplo en la carpeta datos."
         )
 
     with EXCEL.open("rb") as archivo:
@@ -207,10 +272,14 @@ def cargar_datos():
         pagos.columns.astype(str).str.strip()
     )
 
-    validaciones = [
+    validaciones = (
         (
             expedientes,
-            ["ID de práctica", "Cuota programada", "Tipo de dato"],
+            [
+                "ID de práctica",
+                "Cuota programada",
+                "Tipo de dato",
+            ],
         ),
         (
             pagos,
@@ -222,7 +291,7 @@ def cargar_datos():
                 "Pagado MXN",
             ],
         ),
-    ]
+    )
 
     for datos, columnas in validaciones:
         faltantes = set(columnas) - set(datos.columns)
@@ -254,23 +323,20 @@ def cargar_datos():
             errors="raise",
         )
 
-    if expedientes.empty or pagos.empty:
-        raise ValueError(
-            "Los historiales de práctica están vacíos."
-        )
-
     if (
-        pagos[["Esperado MXN", "Pagado MXN"]] < 0
-    ).any().any():
+        expedientes.empty
+        or pagos.empty
+        or (
+            pagos[["Esperado MXN", "Pagado MXN"]] < 0
+        ).any().any()
+    ):
         raise ValueError(
-            "Los historiales contienen importes negativos."
+            "Los historiales de práctica no son válidos."
         )
 
-    expedientes = (
-        expedientes
-        .sort_values("ID de práctica")
-        .reset_index(drop=True)
-    )
+    expedientes = expedientes.sort_values(
+        "ID de práctica"
+    ).reset_index(drop=True)
 
     return expedientes, pagos
 
@@ -381,10 +447,7 @@ def perfil_para(correo, expedientes):
 
 def calcular_resumen(pagos, demo):
 
-    tabla = (
-        pagos.copy()
-        .sort_values("Mes #")
-    )
+    tabla = pagos.copy().sort_values("Mes #")
 
     tabla["faltante"] = (
         tabla["Esperado MXN"]
@@ -450,7 +513,7 @@ def grafica(tabla):
         go.Bar(
             x=tabla["Mes"],
             y=tabla["Pagado MXN"],
-            name="Pago registrado",
+            name="Pago registrado en el ejemplo",
             marker_color="#088b71",
         )
     )
@@ -502,9 +565,8 @@ def respuesta_basada_en_pagos(
     )
 
     aviso = (
-        "Estos importes corresponden a datos "
-        "**sintéticos**; no representan "
-        "saldos ni pagos reales."
+        "Estos importes son **sintéticos** "
+        "y no representan saldos ni pagos reales."
     )
 
     mostrar_grafica = False
@@ -558,12 +620,12 @@ def respuesta_basada_en_pagos(
             "programados "
             f"(**{resumen['porcentaje']:.1f}%**). "
             f"Hay **{resumen['incompletos']} meses** "
-            "con cuotas incompletas.\n\n"
-            "La gráfica compara los importes "
-            "programados y registrados por mes.\n\n"
+            "con cuotas incompletas. "
+            "La gráfica compara el importe "
+            "programado y el registrado mes a mes.\n\n"
             "**Siguiente paso:** identifica los meses "
-            "con mayor diferencia y revisa tus "
-            "comprobantes.\n\n"
+            "con mayor diferencia y consulta tus "
+            "comprobantes antes de hacer un plan real.\n\n"
             + aviso
         )
 
@@ -577,7 +639,7 @@ def respuesta_basada_en_pagos(
             "La diferencia no cubierta de las "
             "12 cuotas de práctica es "
             f"**{peso(resumen['pendiente'])}**.\n\n"
-            "Los abonos anotados como simulación "
+            "Los abonos que anotaste como simulación "
             f"suman **{peso(resumen['extra'])}**. "
             "Si se aplicaran íntegramente a "
             "esa diferencia, quedaría "
@@ -585,9 +647,9 @@ def respuesta_basada_en_pagos(
             "**Instrucciones:**\n"
             "1. Revisa los meses pendientes.\n"
             "2. Compara con tus comprobantes.\n"
-            "3. Solicita el estado de cuenta "
-            "actualizado al administrador "
-            "de tu crédito.\n\n"
+            "3. Solicita a la entidad que administra "
+            "tu crédito un estado de cuenta "
+            "actualizado y las opciones disponibles.\n\n"
             + aviso
         )
 
@@ -602,9 +664,9 @@ def respuesta_basada_en_pagos(
                 "**Tu siguiente paso:** "
                 "en esta simulación no queda "
                 "diferencia de cuotas históricas.\n\n"
-                "Conserva tus comprobantes "
-                "y verifica cualquier importe real "
-                "con el administrador del crédito.\n\n"
+                "Conserva los comprobantes "
+                "y verifica el estado real con "
+                "la entidad que administra tu crédito.\n\n"
                 + aviso
             )
 
@@ -622,26 +684,27 @@ def respuesta_basada_en_pagos(
             )
 
             respuesta = (
-                "**Plan orientativo para el historial "
-                "de práctica**\n\n"
-                "1. **Verifica:** la diferencia "
-                "hipotética pendiente es "
-                f"**{peso(pendiente)}**.\n\n"
+                "**Plan orientativo para este "
+                "historial de práctica**\n\n"
+                "1. **Verifica:** hay una diferencia "
+                "hipotética de "
+                f"**{peso(pendiente)}** "
+                "en las cuotas del periodo.\n"
                 "2. **Reúne:** comprobantes, "
-                "contrato y estado de cuenta.\n\n"
-                "3. **Consulta:** pregunta por "
-                "los requisitos y alternativas "
-                "de regularización disponibles.\n\n"
-                "4. **Simula:** un abono adicional "
-                f"de **{peso(propuesta)}** mensual "
-                "cubriría esa diferencia "
-                f"en aproximadamente **{meses} meses**, "
-                "solo si todo ese dinero se aplica "
+                "contrato y estado de cuenta actualizado.\n"
+                "3. **Consulta:** pregunta a la entidad "
+                "administradora por requisitos y opciones "
+                "formales de regularización.\n"
+                "4. **Simula:** un abono adicional de "
+                f"**{peso(propuesta)}** mensual cubriría "
+                "esa diferencia "
+                f"en unos **{meses} meses**, "
+                "**solo si** cada peso se aplica "
                 "al faltante y no aparecen nuevas "
-                "cuotas, intereses ni recargos.\n\n"
-                "5. **Confirma:** considera tus gastos "
-                "esenciales y las condiciones reales "
-                "antes de adoptar cualquier plan.\n\n"
+                "cuotas, intereses ni recargos.\n"
+                "5. **Confirma:** no adoptes este plan "
+                "sin revisar tus gastos esenciales "
+                "y condiciones reales.\n\n"
                 + aviso
             )
 
@@ -655,9 +718,9 @@ def respuesta_basada_en_pagos(
     ):
 
         respuesta = (
-            f"{base}\n\n"
-            "Es una cifra de simulación, "
-            "no una mensualidad oficial.\n\n"
+            f"{base} "
+            "Es solo una cifra de simulación, "
+            "no tu mensualidad oficial.\n\n"
             + aviso
         )
 
@@ -682,6 +745,8 @@ def sesion_valida():
     )
 
 
+# Validación de sesión
+
 if not sesion_valida():
 
     for clave in [
@@ -698,6 +763,8 @@ if not sesion_valida():
             None,
         )
 
+
+# Inicio de sesión
 
 if not sesion_valida():
 
@@ -745,9 +812,8 @@ if not sesion_valida():
 
         acepta = st.checkbox(
             "Entiendo que los pagos son sintéticos "
-            "y que esta aplicación es una "
-            "demostración, no un portal de "
-            "pagos reales."
+            "y que esta aplicación no es un portal "
+            "oficial de pagos."
         )
 
         enviar = st.form_submit_button(
@@ -759,6 +825,7 @@ if not sesion_valida():
     if enviar:
 
         if not acepta:
+
             st.warning(
                 "Confirma que comprendes "
                 "el carácter demostrativo "
@@ -831,597 +898,5 @@ if not sesion_valida():
             st.rerun()
 
         else:
-            st.error(
-                "Correo o contraseña incorrectos."
-            )
 
-    st.caption(
-        "La cuenta de prueba se guarda en SQLite. "
-        "En Streamlit Community Cloud, esos datos "
-        "pueden perderse cuando la aplicación "
-        "se reinicia o vuelve a desplegarse."
-    )
-
-    st.stop()
-
-
-correo = st.session_state.get(
-    "correo_sesion"
-)
-
-if not correo:
-
-    st.error(
-        "La sesión no está completa. "
-        "Inicia sesión nuevamente."
-    )
-
-    st.stop()
-
-
-identificador = clave_cuenta(
-    correo
-)
-
-if (
-    st.session_state.get(
-        "chat_demo_cuenta"
-    ) != identificador
-):
-
-    st.session_state[
-        "chat_demo"
-    ] = []
-
-    st.session_state[
-        "chat_demo_cuenta"
-    ] = identificador
-
-
-try:
-
-    perfiles, movimientos = cargar_datos()
-
-    perfil = perfil_para(
-        correo,
-        perfiles,
-    )
-
-    id_demo = str(
-        perfil["ID de práctica"]
-    )
-
-    pagos = movimientos[
-        movimientos["ID ficticio"]
-        .astype(str) == id_demo
-    ].copy()
-
-    if pagos.empty:
-        raise ValueError(
-            "No hay pagos vinculados "
-            "al expediente ficticio."
-        )
-
-    registros = abonos(
-        identificador
-    )
-
-    resumen = calcular_resumen(
-        pagos,
-        registros,
-    )
-
-except Exception as error:
-
-    st.error(
-        "No se pudo abrir el historial "
-        f"de ejemplo: {error}"
-    )
-
-    st.stop()
-
-
-st.markdown(
-    """
-    <div class="hb-top">
-        <b>🏠 HipotecaBot</b>
-        <br>
-        <small>
-            ● Sesión activa ·
-            Asistente de seguimiento ·
-            Modo profundo
-        </small>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-
-st.caption(
-    f"Perfil de práctica: "
-    f"{html.escape(id_demo)} · "
-    f"Año {int(perfil['Año'])} · "
-    "Datos sintéticos, no una cuenta real"
-)
-
-
-with st.sidebar:
-
-    st.markdown(
-        "### Mi sesión"
-    )
-
-    st.caption(
-        "Cuenta de demostración activa"
-    )
-
-    st.write(
-        "El historial ficticio se asigna "
-        "automáticamente a esta cuenta."
-    )
-
-    with st.expander(
-        "Registrar abono de prueba"
-    ):
-
-        st.caption(
-            "No procesa pagos reales ni "
-            "confirma abonos ante ninguna "
-            "entidad financiera."
-        )
-
-        with st.form(
-            "registrar_abono"
-        ):
-
-            valor = st.number_input(
-                "Monto hipotético (MXN)",
-                min_value=1.0,
-                max_value=1_000_000.0,
-                value=500.0,
-                step=100.0,
-            )
-
-            guardar = (
-                st.form_submit_button(
-                    "Guardar simulación"
-                )
-            )
-
-        if guardar:
-
-            registrar_abono(
-                identificador,
-                valor,
-            )
-
-            st.success(
-                "Abono hipotético registrado "
-                "en esta instalación."
-            )
-
-            st.rerun()
-
-    if st.button(
-        "Borrar mi chat de esta sesión"
-    ):
-
-        st.session_state[
-            "chat_demo"
-        ] = []
-
-        st.rerun()
-
-    if st.button(
-        "Cerrar sesión"
-    ):
-
-        for clave in list(
-            st.session_state
-        ):
-            del st.session_state[clave]
-
-        st.rerun()
-
-
-columna1, columna2, columna3 = (
-    st.columns(3)
-)
-
-with columna1:
-
-    st.metric(
-        "Cuota de ejemplo",
-        f"${float(perfil['Cuota programada']):,.0f}",
-    )
-
-with columna2:
-
-    st.metric(
-        "Pagado en 12 meses",
-        f"${resumen['pagado']:,.0f}",
-    )
-
-with columna3:
-
-    st.metric(
-        "Faltante simulado",
-        f"${resumen['pendiente_hipotetico']:,.0f}",
-    )
-
-
-st.caption(
-    "El faltante no es el saldo de un crédito. "
-    "Los abonos de prueba no modifican "
-    "el Excel ni acreditan pagos reales."
-)
-
-
-st.session_state.setdefault(
-    "chat_demo",
-    [],
-)
-
-
-if not st.session_state["chat_demo"]:
-
-    with st.chat_message(
-        "assistant",
-        avatar="🏠",
-    ):
-
-        st.markdown(
-            "¡Hola! Ya tengo cargado "
-            "**tu historial de práctica**. "
-            "Puedo decirte cuánto aparece "
-            "pagado, mostrar la evolución "
-            "mensual y sugerir próximos pasos "
-            "concretos. ¿Qué te gustaría revisar?"
-        )
-
-
-for indice, mensaje in enumerate(
-    st.session_state["chat_demo"]
-):
-
-    with st.chat_message(
-        mensaje["role"],
-        avatar=(
-            "🏠"
-            if mensaje["role"] == "assistant"
-            else "👤"
-        ),
-    ):
-
-        st.markdown(
-            mensaje["content"]
-        )
-
-        if mensaje.get("grafica"):
-
-            st.plotly_chart(
-                grafica(
-                    resumen["tabla"]
-                ),
-                use_container_width=True,
-                config={
-                    "displayModeBar": False,
-                },
-                key=f"grafica_{indice}",
-            )
-
-
-with st.expander(
-    "Cómo funciona · Privacidad y voz",
-    expanded=False,
-):
-
-    st.markdown(
-        "**Los datos del Excel son sintéticos.** "
-        "La cuenta sirve para abrir siempre "
-        "el mismo historial de práctica "
-        "en esta instalación.\n\n"
-        "El chat se conserva durante la sesión "
-        "del navegador. Los abonos de prueba "
-        "se guardan en SQLite local, que no "
-        "garantiza persistencia en Streamlit "
-        "Community Cloud.\n\n"
-        "**IA externa:** cuando se activa, "
-        "se envía una síntesis de los importes "
-        "del ejemplo, sin el correo ni el "
-        "identificador ficticio.\n\n"
-        "No escribas contraseñas, documentos "
-        "personales ni información bancaria real."
-    )
-
-    hablar = st.toggle(
-        "Escuchar respuestas con Fish Audio",
-        value=False,
-        key="hablar_demo",
-    )
-
-    usar_ia = st.toggle(
-        "Consultar NVIDIA para preguntas abiertas",
-        value=False,
-        key="ia_demo",
-        disabled=(
-            proveedor_disponible() != "NVIDIA"
-        ),
-    )
-
-    if proveedor_disponible() != "NVIDIA":
-
-        st.caption(
-            "NVIDIA está desactivado. "
-            "Configura NVIDIA_API_KEY "
-            "en Streamlit Secrets."
-        )
-
-
-if not st.session_state["chat_demo"]:
-
-    columna1, columna2, columna3 = (
-        st.columns(3)
-    )
-
-    with columna1:
-
-        if st.button(
-            "¿Cómo voy?",
-            use_container_width=True,
-        ):
-
-            st.session_state[
-                "consulta_rapida"
-            ] = "¿Cómo voy con mis pagos?"
-
-    with columna2:
-
-        if st.button(
-            "Ver gráfica",
-            use_container_width=True,
-        ):
-
-            st.session_state[
-                "consulta_rapida"
-            ] = (
-                "Muéstrame la gráfica "
-                "de mis pagos"
-            )
-
-    with columna3:
-
-        if st.button(
-            "¿Qué hago ahora?",
-            use_container_width=True,
-        ):
-
-            st.session_state[
-                "consulta_rapida"
-            ] = (
-                "¿Qué hago para mejorar "
-                "mis pagos?"
-            )
-
-
-pregunta = st.chat_input(
-    "Pregunta por tus pagos, tu avance "
-    "o tus próximos pasos…"
-)
-
-pregunta = (
-    pregunta
-    or st.session_state.pop(
-        "consulta_rapida",
-        None,
-    )
-)
-
-
-if pregunta and pregunta.strip():
-
-    pregunta = (
-        pregunta.strip()[:900]
-    )
-
-    st.session_state[
-        "chat_demo"
-    ].append(
-        {
-            "role": "user",
-            "content": pregunta,
-        }
-    )
-
-    respuesta_local, mostrar_grafica = (
-        respuesta_basada_en_pagos(
-            pregunta,
-            perfil,
-            resumen,
-        )
-    )
-
-    with st.chat_message(
-        "user",
-        avatar="👤",
-    ):
-
-        st.markdown(
-            pregunta
-        )
-
-    with st.chat_message(
-        "assistant",
-        avatar="🏠",
-    ):
-
-        if respuesta_local:
-
-            respuesta = respuesta_local
-
-            st.markdown(
-                respuesta
-            )
-
-        elif (
-            st.session_state.get("ia_demo")
-            and proveedor_disponible() == "NVIDIA"
-        ):
-
-            contexto = (
-                "Contexto estrictamente sintético: "
-                "cuota de ejemplo "
-                f"{float(perfil['Cuota programada']):.2f} MXN; "
-                "programado en 12 meses "
-                f"{resumen['esperado']:.2f} MXN; "
-                "pagado "
-                f"{resumen['pagado']:.2f} MXN; "
-                "faltante histórico tras "
-                "abonos hipotéticos "
-                f"{resumen['pendiente_hipotetico']:.2f} MXN.\n\n"
-                "No hay tasas, contratos ni "
-                "situación económica reales.\n\n"
-                "Responde en español claro, "
-                "de forma breve y con "
-                "instrucciones concretas.\n\n"
-                "Habla de los créditos "
-                "hipotecarios de forma general. "
-                "No menciones instituciones "
-                "específicas ni atribuyas "
-                "políticas oficiales.\n\n"
-                "Distingue siempre los datos "
-                "hipotéticos de los reales.\n\n"
-                "No afirmes que conoces un "
-                "saldo oficial.\n\n"
-                "Pregunta: "
-                + pregunta
-            )
-
-            try:
-
-                with st.spinner(
-                    "Preparando orientación…"
-                ):
-
-                    respuesta = texto_neutro(
-                        "".join(
-                            responder_ia_stream(
-                                contexto,
-                                modo="Profundo",
-                            )
-                        )
-                    )
-
-                if not respuesta.strip():
-
-                    raise ValueError(
-                        "Respuesta sin contenido"
-                    )
-
-                st.markdown(
-                    respuesta
-                )
-
-                st.caption(
-                    "Respuesta de NVIDIA basada "
-                    "en datos de prueba. "
-                    "Confirma cualquier condición "
-                    "real con el administrador "
-                    "de tu crédito."
-                )
-
-            except Exception as error:
-
-                st.warning(
-                    "La IA externa no pudo "
-                    "responder: "
-                    + diagnostico_seguro(
-                        error
-                    )
-                )
-
-                respuesta = (
-                    "Puedo ayudarte a revisar "
-                    "tu historial de ejemplo. "
-                    "Prueba con «¿cómo voy?», "
-                    "«muéstrame la gráfica» "
-                    "o «¿qué hago para mejorar "
-                    "mis pagos?»."
-                )
-
-                st.markdown(
-                    respuesta
-                )
-
-        else:
-
-            respuesta = (
-                "Con tu historial de ejemplo "
-                "puedo mostrar importes, "
-                "evolución y pasos concretos.\n\n"
-                "Puedes preguntar:\n\n"
-                "- ¿Cómo voy con mis pagos?\n"
-                "- ¿Cuánto me falta?\n"
-                "- ¿Qué hago ahora?\n\n"
-                "Para consultas generales "
-                "más complejas, puedes activar "
-                "NVIDIA en las opciones."
-            )
-
-            st.markdown(
-                respuesta
-            )
-
-        if mostrar_grafica:
-
-            st.plotly_chart(
-                grafica(
-                    resumen["tabla"]
-                ),
-                use_container_width=True,
-                config={
-                    "displayModeBar": False,
-                },
-            )
-
-        if st.session_state.get(
-            "hablar_demo"
-        ):
-
-            try:
-
-                from fish_voice import (
-                    generar_voz_fish,
-                )
-
-                texto_voz = re.sub(
-                    r"[`*_#>\[\]]",
-                    "",
-                    respuesta,
-                )[:1800]
-
-                audio = generar_voz_fish(
-                    texto_voz
-                )
-
-                st.audio(
-                    audio,
-                    format="audio/mp3",
-                )
-
-            except Exception:
-
-                st.caption(
-                    "No se pudo generar el audio; "
-                    "la respuesta escrita está "
-                    "disponible."
-                )
-
-    st.session_state[
-        "chat_demo"
-    ].append(
-        {
-            "role": "assistant",
-            "content": respuesta,
-            "grafica": mostrar_grafica,
-        }
-    )
+        
