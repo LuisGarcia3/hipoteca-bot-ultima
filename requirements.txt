@@ -4,4 +4,4 @@ plotly>=5.20
 openpyxl>=3.1
 requests>=2.31
 fish-audio-sdk
-SpeechRecognition>=3.10
+SpeechRecognition>=3.12
