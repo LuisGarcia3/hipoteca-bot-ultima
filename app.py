@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import html
 import io
+import wave
 import math
 import re
 import sqlite3
@@ -16,6 +17,7 @@ from pathlib import Path
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import speech_recognition as sr
 
 from acceso_local import registrar, verificar
 from ia_proveedores import proveedor_disponible, responder_ia_stream, diagnostico_seguro
@@ -71,6 +73,31 @@ def neutralizar_texto(texto):
         texto, flags=re.IGNORECASE,
     )
     return texto
+
+
+def transcribir_nota_voz(datos_audio: bytes) -> str:
+    """Transcribe una nota WAV con reconocimiento remoto, previo consentimiento."""
+    if len(datos_audio) > 8 * 1024 * 1024:
+        raise ValueError('La nota de voz excede el límite de 8 MB.')
+    try:
+        with wave.open(io.BytesIO(datos_audio), 'rb') as audio_wav:
+            segundos = audio_wav.getnframes() / max(audio_wav.getframerate(), 1)
+        if segundos > 60:
+            raise ValueError('Graba una nota de voz de máximo 60 segundos.')
+    except wave.Error as exc:
+        raise ValueError('El audio no tiene un formato WAV válido.') from exc
+
+    reconocedor = sr.Recognizer()
+    reconocedor.operation_timeout = 25
+    with sr.AudioFile(io.BytesIO(datos_audio)) as fuente:
+        grabacion = reconocedor.record(fuente)
+    try:
+        texto = reconocedor.recognize_google(grabacion, language='es-MX')
+    except sr.UnknownValueError as exc:
+        raise ValueError('No se entendió la grabación. Intenta hablar más cerca del micrófono.') from exc
+    except sr.RequestError as exc:
+        raise ValueError('El servicio de transcripción no está disponible. Escribe tu consulta.') from exc
+    return str(texto or '').strip()
 
 
 def filtrar_stream(fragmentos):
@@ -234,7 +261,7 @@ def sesion_valida():
 if not sesion_valida():
     # Eliminar el estado de acceso inconsistente y cualquier chat antiguo.
     for clave in ('entrada_activa', 'correo_sesion', 'chat_demo',
-                  'chat_demo_cuenta', 'consulta_rapida', 'ia_demo', 'hablar_demo'):
+                  'chat_demo_cuenta', 'consulta_rapida', 'ia_demo', 'hablar_demo', 'permitir_transcripcion'):
         st.session_state.pop(clave, None)
 
 if not sesion_valida():
@@ -330,6 +357,8 @@ if not st.session_state['chat_demo']:
 for i,msg in enumerate(st.session_state.chat_demo):
     with st.chat_message(msg['role'],avatar='🏠' if msg['role']=='assistant' else '👤'):
         st.markdown(neutralizar_texto(msg['content']))
+        if msg['role'] == 'user' and msg.get('audio_bytes'):
+            st.audio(msg['audio_bytes'], format='audio/wav')
         if msg.get('grafica'):
             st.plotly_chart(grafica(resumen['tabla']),use_container_width=True,config={'displayModeBar':False},key=f'g{i}')
 
@@ -339,6 +368,13 @@ with st.expander('Cómo funciona · Privacidad y voz',expanded=False):
                 'en SQLite local, que no garantiza persistencia en Streamlit Community Cloud.\n\n'
                 '**IA externa:** puede activarse abajo; solo se envía una síntesis de cifras del ejemplo, nunca el correo ni '
                 'el identificador ficticio. El texto que escribas en una consulta abierta puede enviarse al proveedor. No escribas datos bancarios, contraseñas ni documentos reales.')
+    st.toggle(
+        '🎙️ Permitir enviar notas de voz (transcripción externa)',
+        value=False,
+        key='permitir_transcripcion',
+        help='Al enviar una nota, el audio se transcribe mediante el servicio de reconocimiento de voz de Google. No grabes datos bancarios ni personales reales.',
+    )
+    st.caption('Las notas de voz se transcriben en español; el audio se mantiene solo en la sesión de la demo. Fish Audio reproduce la respuesta del bot, pero no transcribe tus mensajes.')
     hablar=st.toggle('Escuchar respuestas con Fish Audio (opcional)',value=False,key='hablar_demo')
     usar_ia=st.toggle('Consultar NVIDIA para preguntas abiertas (opcional)',value=False,key='ia_demo',
                       disabled=proveedor_disponible()!='NVIDIA')
@@ -354,16 +390,59 @@ if not st.session_state.chat_demo:
     with c3:
         if st.button('¿Qué hago ahora?',use_container_width=True):st.session_state.consulta_rapida='¿Qué hago para mejorar mis pagos?'
 
-pregunta=st.chat_input('Pregunta por tus pagos, tu avance o tus próximos pasos…')
-pregunta=pregunta or st.session_state.pop('consulta_rapida',None)
+# Streamlit 1.52+ muestra el micrófono en la misma barra del chat.
+entrada_chat = st.chat_input(
+    'Escribe o graba tu pregunta sobre tus pagos…',
+    accept_audio=bool(st.session_state.get('permitir_transcripcion', False)),
+    audio_sample_rate=16000,
+)
+pregunta = ''
+audio_bytes = None
+texto_mostrado = ''
+
+if isinstance(entrada_chat, str):
+    pregunta = entrada_chat.strip()
+elif entrada_chat is not None:
+    pregunta = str(getattr(entrada_chat, 'text', '') or '').strip()
+    audio_adjunto = getattr(entrada_chat, 'audio', None)
+    if audio_adjunto is not None:
+        if not st.session_state.get('permitir_transcripcion', False):
+            st.warning('Activa la transcripción de voz en Opciones antes de enviar una nota.')
+        else:
+            try:
+                audio_bytes = audio_adjunto.getvalue()
+                with st.spinner('Transcribiendo tu nota de voz…'):
+                    texto_voz = transcribir_nota_voz(audio_bytes)
+                if not texto_voz:
+                    raise ValueError('No se encontró una pregunta audible.')
+                pregunta = f'{pregunta} {texto_voz}'.strip()
+                texto_mostrado = f'🎤 **Nota de voz:** {texto_voz}'
+            except (ValueError, OSError, sr.WaitTimeoutError) as exc:
+                st.warning(str(exc))
+                audio_bytes = None
+                pregunta = ''
+            except Exception:
+                st.warning('No se pudo transcribir el audio. Prueba nuevamente o escribe tu mensaje.')
+                audio_bytes = None
+                pregunta = ''
+
+if not pregunta:
+    pregunta = st.session_state.pop('consulta_rapida', None) or ''
+
 if isinstance(pregunta, str) and pregunta.strip():
-    pregunta=pregunta.strip()[:900]
+    pregunta = pregunta.strip()[:900]
     if not isinstance(st.session_state.get('chat_demo'), list):
         st.session_state['chat_demo'] = []
-    st.session_state['chat_demo'].append({'role':'user','content':pregunta})
+    texto_mostrado = texto_mostrado or pregunta
+    mensaje_usuario = {'role': 'user', 'content': texto_mostrado}
+    if audio_bytes is not None:
+        mensaje_usuario['audio_bytes'] = audio_bytes
+    st.session_state['chat_demo'].append(mensaje_usuario)
     local,con_grafica=respuesta_basada_en_pagos(pregunta,perfil,resumen)
     with st.chat_message('user',avatar='👤'):
-        st.markdown(pregunta)
+        st.markdown(texto_mostrado)
+        if audio_bytes is not None:
+            st.audio(audio_bytes,format='audio/wav')
     with st.chat_message('assistant',avatar='🏠'):
         if local:
             respuesta=local
